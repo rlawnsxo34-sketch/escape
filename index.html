@@ -1892,11 +1892,36 @@
         };
 
         /* =========================================================
-           1-C. 한국어 음성 읽어주기 (TTS - Web Speech API)
+           1-C. 한국어 음성 읽어주기 (TTS - 크롬·사파리·모바일 안정화)
            ========================================================= */
         const TTSManager = {
             enabled: false,
+            koVoice: null,
+            currentUtterance: null,
+            speakTimer: null,
+
+            init() {
+                try {
+                    if (!('speechSynthesis' in window)) return;
+                    const loadVoices = () => {
+                        const voices = window.speechSynthesis.getVoices() || [];
+                        this.koVoice =
+                            voices.find(v => v.lang && v.lang.toLowerCase() === 'ko-kr' && /google|yuna|sora|heami|natural/i.test(v.name)) ||
+                            voices.find(v => v.lang && v.lang.toLowerCase().startsWith('ko')) ||
+                            null;
+                    };
+                    loadVoices();
+                    if (typeof window.speechSynthesis.onvoiceschanged !== 'undefined') {
+                        window.speechSynthesis.onvoiceschanged = loadVoices;
+                    }
+                } catch (e) {}
+            },
+
             toggle() {
+                if (!('speechSynthesis' in window)) {
+                    UI.showToast('이 브라우저에서는 음성 읽어주기를 지원하지 않아요. 크롬이나 사파리에서 열어 주세요!', 'error');
+                    return;
+                }
                 this.enabled = !this.enabled;
                 const btn = document.getElementById('tts-btn');
                 if (btn) {
@@ -1905,29 +1930,108 @@
                 }
                 if (this.enabled) {
                     UI.showInfo('🗣️ 음성 읽어주기가 켜졌습니다!');
-                    this.speakCurrentSlide();
+                    // 사용자 클릭 제스처 안에서 즉시 발화하여 모바일/크롬 오디오 잠금 해제
+                    const text = this.getCurrentSlideText() || '음성 읽어주기가 켜졌습니다. 함께 숲을 탐험해 볼까요?';
+                    this.speak(text, true);
                 } else {
                     this.stop();
                     UI.showInfo('🔇 음성 읽어주기가 꺼졌습니다.');
                 }
             },
-            speak(text) {
+
+            getCurrentSlideText() {
+                const slide = document.querySelector('.slide.active');
+                if (!slide) return '';
+                const id = slide.id;
+                if (id === 'slide1') return '비밀의 숲, 7가지 자물쇠! 문을 터치해 모험을 시작해 보세요.';
+                if (id === 'slide-prologue') {
+                    return Array.from(slide.querySelectorAll('.prologue-line')).map(el => el.innerText.trim()).join(' ');
+                }
+                const dlg = slide.querySelector('.dialogue-text');
+                if (dlg && dlg.innerText.trim()) return dlg.innerText.trim();
+                const offline = slide.querySelector('.offline-box');
+                if (offline && offline.innerText.trim()) return offline.innerText.trim();
+                if (id === 'slide32') return '축하합니다! 7가지 숲의 비밀을 모두 찾았습니다. 숲의 문을 열어 보세요!';
+                if (id === 'slide33') return '숲의 문이 활짝 열렸습니다! 비밀의 숲 수호대 인증서를 확인해 보세요.';
+                return '';
+            },
+
+            speak(text, immediate = false) {
                 try {
                     if (!('speechSynthesis' in window) || !text) return;
-                    window.speechSynthesis.cancel();
-                    const utter = new SpeechSynthesisUtterance(text.replace(/\s+/g, ' ').trim());
-                    utter.lang = 'ko-KR';
-                    utter.rate = 1.02;
-                    utter.pitch = 1.08;
-                    window.speechSynthesis.speak(utter);
+                    const cleanText = text.replace(/[🌳🛡️🎵🍄😈💧🍂🔥✨🃏🔑🎉🔬📖🕊️🌍🔍⚡🚩🔄]/g, '').replace(/\s+/g, ' ').trim();
+                    if (!cleanText) return;
+
+                    clearTimeout(this.speakTimer);
+                    const synth = window.speechSynthesis;
+                    const wasBusy = synth.speaking || synth.pending;
+                    if (wasBusy) synth.cancel();
+
+                    const doSpeak = () => {
+                        try {
+                            if (synth.paused) synth.resume();
+                            if (!this.koVoice) {
+                                const voices = synth.getVoices() || [];
+                                this.koVoice = voices.find(v => v.lang && v.lang.toLowerCase().startsWith('ko')) || null;
+                            }
+                            const utter = new SpeechSynthesisUtterance(cleanText);
+                            utter.lang = 'ko-KR';
+                            if (this.koVoice) utter.voice = this.koVoice;
+                            utter.rate = 1.0;
+                            utter.pitch = 1.05;
+                            utter.volume = 1.0;
+
+                            utter.onstart = () => {
+                                SoundManager.duckBgm(true);
+                                document.querySelectorAll('.slide.active .tts-replay-btn').forEach(b => {
+                                    b.style.background = 'var(--gold)';
+                                    b.style.color = 'var(--forest-deep)';
+                                });
+                            };
+                            const cleanup = () => {
+                                SoundManager.duckBgm(false);
+                                document.querySelectorAll('.tts-replay-btn').forEach(b => {
+                                    b.style.background = '';
+                                    b.style.color = '';
+                                });
+                                if (this.currentUtterance === utter) this.currentUtterance = null;
+                            };
+                            utter.onend = cleanup;
+                            utter.onerror = cleanup;
+
+                            this.currentUtterance = utter;
+                            synth.speak(utter);
+                            if (synth.paused) synth.resume();
+                        } catch (e) {}
+                    };
+
+                    // 크롬에서 cancel() 직후 동기 speak()가 씹히는 버그 방지
+                    if (wasBusy && !immediate) {
+                        this.speakTimer = setTimeout(doSpeak, 90);
+                    } else if (wasBusy) {
+                        this.speakTimer = setTimeout(doSpeak, 50);
+                    } else {
+                        doSpeak();
+                    }
                 } catch (e) {}
             },
+
             speakCurrentSlide() {
-                const active = document.querySelector('.slide.active .dialogue-text');
-                if (active) this.speak(active.innerText);
+                const text = this.getCurrentSlideText();
+                if (text) this.speak(text, false);
             },
+
             stop() {
-                try { if ('speechSynthesis' in window) window.speechSynthesis.cancel(); } catch (e) {}
+                clearTimeout(this.speakTimer);
+                this.currentUtterance = null;
+                try {
+                    if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+                } catch (e) {}
+                SoundManager.duckBgm(false);
+                document.querySelectorAll('.tts-replay-btn').forEach(b => {
+                    b.style.background = '';
+                    b.style.color = '';
+                });
             }
         };
 
@@ -2787,6 +2891,7 @@
                 if (r6) r6.addEventListener('keydown', e => { if (e.key === 'Enter') QuizManager.checkDirectInput('input-room6', '지렁이', 'slide26', '비 오는 날 땅 위로 자주 나오는 길쭉한 3글자 친구야!'); });
 
                 IconEngine.hydrate(document);
+                TTSManager.init();
                 // 각 RPG 대화창에 '다시 듣기' 음성 버튼 자동 부착
                 document.querySelectorAll('.rpg-dialogue').forEach(box => {
                     const dlg = box.querySelector('.dialogue-text');
@@ -2796,9 +2901,23 @@
                     btn.type = 'button';
                     btn.title = '대사 음성으로 듣기';
                     btn.innerHTML = IconEngine.makeSvg('fa-volume-high') + ' 듣기';
-                    btn.addEventListener('click', () => TTSManager.speak(dlg.innerText));
+                    btn.addEventListener('click', () => TTSManager.speak(dlg.innerText, true));
                     box.style.position = 'relative';
                     box.appendChild(btn);
+                });
+                document.querySelectorAll('.edu-board').forEach(board => {
+                    const btn = document.createElement('button');
+                    btn.className = 'tts-replay-btn';
+                    btn.style.top = '12px';
+                    btn.style.right = '14px';
+                    btn.type = 'button';
+                    btn.title = '지식 칠판 음성으로 듣기';
+                    btn.innerHTML = IconEngine.makeSvg('fa-volume-high') + ' 칠판 듣기';
+                    btn.addEventListener('click', () => {
+                        const text = Array.from(board.querySelectorAll('h4, li')).map(el => el.innerText.trim()).join('. ');
+                        TTSManager.speak(text, true);
+                    });
+                    board.appendChild(btn);
                 });
 
                 // 강사용 키보드 단축키 (← 이전, M 맵, B BGM, S 음성, F 전체화면, Esc 모달 닫기)
